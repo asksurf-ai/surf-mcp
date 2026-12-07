@@ -1,18 +1,26 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import { createServer, request, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { handleMcpHttpRequest } from "./http.js";
+import type { OpenAPISpec } from "./spec.js";
 
 const ORIGINAL_ENV = { ...process.env };
+const ORIGINAL_FETCH = globalThis.fetch;
 
 afterEach(() => {
   process.env = { ...ORIGINAL_ENV };
+  globalThis.fetch = ORIGINAL_FETCH;
 });
 
 type Captured = { status?: number; headers?: Record<string, unknown>; body?: string };
 
-function fakeExchange(method: string, headers: Record<string, string> = {}) {
+function fakeExchange(
+  method: string,
+  headers: Record<string, string> = {},
+  body?: Record<string, unknown>
+) {
   const captured: Captured = {};
-  const req = { method, headers } as unknown as IncomingMessage;
+  const req = { method, headers, body } as unknown as IncomingMessage;
   const res = {
     writeHead(status: number, hdrs: Record<string, unknown>) {
       captured.status = status;
@@ -27,10 +35,61 @@ function fakeExchange(method: string, headers: Record<string, string> = {}) {
   return { req, res, captured };
 }
 
+const SPEC: OpenAPISpec = {
+  info: { title: "Surf", version: "test" },
+  paths: {
+    "/gateway/v1/market/price": {
+      get: { operationId: "market-price", summary: "price", tags: ["Market"] },
+    },
+  },
+};
+
+async function listen(server: ReturnType<typeof createServer>): Promise<number> {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  return (server.address() as AddressInfo).port;
+}
+
+async function postMcp(
+  port: number,
+  authorization: string,
+  body: Record<string, unknown>
+): Promise<{ status: number; body: string }> {
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/mcp",
+        method: "POST",
+        headers: {
+          accept: "application/json, text/event-stream",
+          authorization,
+          "content-length": Buffer.byteLength(payload),
+          "content-type": "application/json",
+        },
+      },
+      (res) => {
+        let responseBody = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          responseBody += chunk;
+        });
+        res.on("end", () => {
+          resolve({ status: res.statusCode ?? 0, body: responseBody });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.end(payload);
+  });
+}
+
 describe("handleMcpHttpRequest", () => {
   test("answers an authenticated GET with 405 instead of an empty SSE stream", async () => {
-    process.env.SURF_MCP_REQUIRE_AUTH = "1";
-    process.env.SURF_OAUTH_AUTHORIZATION_SERVER = "https://api.asksurf.ai/muninn/v2/oauth";
     const { req, res, captured } = fakeExchange("GET", {
       authorization: "Bearer token",
       accept: "text/event-stream",
@@ -44,13 +103,90 @@ describe("handleMcpHttpRequest", () => {
   });
 
   test("still challenges a credential-less GET so OAuth discovery works", async () => {
-    process.env.SURF_MCP_REQUIRE_AUTH = "1";
-    process.env.SURF_OAUTH_AUTHORIZATION_SERVER = "https://api.asksurf.ai/muninn/v2/oauth";
     const { req, res, captured } = fakeExchange("GET");
 
     await handleMcpHttpRequest(req, res, "chatgpt");
 
     expect(captured.status).toBe(401);
     expect(String(captured.headers?.["www-authenticate"])).toContain("resource_metadata=");
+  });
+
+  const unauthenticatedRequests = [
+    ["initialize", { jsonrpc: "2.0", id: 1, method: "initialize", params: {} }],
+    ["tools/list", { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }],
+    [
+      "tools/call",
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "surf_market", arguments: { command: "price" } },
+      },
+    ],
+  ] as const;
+
+  for (const [name, body] of unauthenticatedRequests) {
+    test(`rejects unauthenticated HTTP ${name} even with a deployment key configured`, async () => {
+      delete process.env.SURF_MCP_REQUIRE_AUTH;
+      process.env.SURF_API_KEY = "deployment-service-key";
+      process.env.SURF_MCP_RESOURCE_URL = "https://mcp.example.com";
+      const { req, res, captured } = fakeExchange("POST", {}, body);
+
+      await handleMcpHttpRequest(req, res, "default");
+
+      expect(captured.status).toBe(401);
+      expect(String(captured.headers?.["www-authenticate"])).toBe(
+        'Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"'
+      );
+      expect(JSON.parse(captured.body ?? "{}").error.code).toBe(-32001);
+    });
+  }
+
+  test("rejects a malformed Authorization header on the ChatGPT route", async () => {
+    process.env.SURF_API_KEY = "deployment-service-key";
+    const { req, res, captured } = fakeExchange("POST", {
+      authorization: "Basic deployment-service-key",
+    });
+
+    await handleMcpHttpRequest(req, res, "chatgpt");
+
+    expect(captured.status).toBe(401);
+    expect(String(captured.headers?.["www-authenticate"])).toContain("resource_metadata=");
+  });
+
+  test("forwards only the caller's token to the Surf data API", async () => {
+    process.env.SURF_API_KEY = "deployment-service-key";
+    let upstreamAuthorization: string | undefined;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) === "https://api.asksurf.ai/gateway/openapi.json") {
+        return Response.json(SPEC);
+      }
+      upstreamAuthorization = new Headers(init?.headers).get("authorization") ?? undefined;
+      return Response.json({ data: { price: 1 } });
+    }) as typeof fetch;
+
+    const server = createServer((req, res) => {
+      void handleMcpHttpRequest(req, res, "default");
+    });
+    const port = await listen(server);
+
+    try {
+      const response = await postMcp(port, "Bearer sk-surf-caller", {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "surf_market",
+          arguments: { command: "price", params: { symbol: "BTC" } },
+        },
+      });
+
+      expect(response.status).toBe(200);
+      expect(upstreamAuthorization).toBe("Bearer sk-surf-caller");
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
   });
 });

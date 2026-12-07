@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { buildAuthChallenge, oauthDiscoverable } from "./auth.js";
+import { buildAuthChallenge } from "./auth.js";
 import { PROFILES, type ProfileName } from "./profiles.js";
 import { createSurfServer } from "./server.js";
 import { loadSpec } from "./spec.js";
@@ -17,10 +17,10 @@ export async function handleMcpHttpRequest(
   res: ServerResponse,
   profile: ProfileName = "default"
 ): Promise<void> {
-  // Auth-required deployments challenge credential-less requests so MCP
-  // clients launch the OAuth login on the user's device (see buildAuthChallenge).
-  const profileRequiresAuth = Boolean(PROFILES[profile].oauthOnly) && oauthDiscoverable();
-  const challenge = buildAuthChallenge(req.headers.authorization, profileRequiresAuth);
+  // Challenge before the transport sees the JSON-RPC request so initialize,
+  // tools/list, and tools/call are all gated and OAuth-capable clients can
+  // launch the login flow from the first request.
+  const challenge = buildAuthChallenge(req.headers.authorization);
   if (challenge) {
     res.writeHead(401, {
       "content-type": "application/json",
@@ -32,7 +32,7 @@ export async function handleMcpHttpRequest(
         error: {
           code: -32001,
           message:
-            profileRequiresAuth
+            PROFILES[profile].oauthOnly
               ? "Authentication required: complete the OAuth flow advertised in WWW-Authenticate."
               : "Authentication required: complete the OAuth flow advertised in WWW-Authenticate, or supply a Surf API key as a Bearer token.",
         },
@@ -67,11 +67,11 @@ export async function handleMcpHttpRequest(
   }
 
   const spec = await getSpec();
-  // Forward the caller's own credentials so usage and billing attach to the
-  // caller's Surf account; resolveAuthorization falls back to the service key.
+  // HTTP credentials come only from the caller. The deployment's SURF_API_KEY
+  // must never authenticate or bill an internet request.
   const server = createSurfServer(
     spec,
-    { authorization: req.headers.authorization },
+    { authorization: req.headers.authorization, transport: "http" },
     profile
   );
   const transport = new StreamableHTTPServerTransport({

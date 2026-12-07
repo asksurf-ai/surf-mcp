@@ -13,7 +13,7 @@ Register `/mcp/chatgpt`, not `/mcp`. OpenAI rejected Surf v1.0.0 because the plu
 
 The ChatGPT profile currently exposes 33 tools. Before every submission, deploy the current server, complete an OAuth link with the dedicated review account, rescan the live endpoint, and run a real tool call through ChatGPT; a successful tool scan alone does not prove the data path works.
 
-The `/mcp/chatgpt` endpoint is OAuth-only and forwards the signed-in user's OAuth token to the Surf data API. It answers credential-less requests with `401` and an RFC 9728 `WWW-Authenticate` challenge; every tool advertises only the `oauth2` security scheme. `/mcp` remains available for anonymous or API-key clients and is not the endpoint submitted to OpenAI.
+The `/mcp/chatgpt` endpoint is OAuth-only and forwards the signed-in user's OAuth token to the Surf data API. It answers credential-less requests with `401` and an RFC 9728 `WWW-Authenticate` challenge; every tool advertises only the `oauth2` security scheme. `/mcp` also requires caller authentication and accepts a Surf OAuth token or API key; it is not the endpoint submitted to OpenAI.
 
 OpenAI's portal does not provide an API-key connection flow. A Surf API key supplied outside OAuth will not reach this MCP server, so the review account must link through Surf OAuth during connection and scan. Put the account address and exact sign-in instructions in the private **Review details** form. Never put credentials, a fixed OTP, an API key, or reviewer instructions in this repository or the ZIP.
 

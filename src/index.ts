@@ -14,7 +14,7 @@ async function startStdio(): Promise<void> {
   const spec = await loadSpec();
   console.error(`[surf-mcp] Loaded spec v${spec.info.version}`);
 
-  const server = createSurfServer(spec);
+  const server = createSurfServer(spec, { transport: "stdio" });
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("[surf-mcp] Server running on stdio");
