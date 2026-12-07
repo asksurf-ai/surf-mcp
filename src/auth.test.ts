@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { buildAuthChallenge, resolveAuthorization } from "./auth.js";
+import {
+  buildAuthChallenge,
+  isBearerAuthorization,
+  resolveAuthorization,
+} from "./auth.js";
 import { buildProtectedResourceMetadata } from "./wellknown.js";
 
 const ORIGINAL_ENV = { ...process.env };
@@ -9,26 +13,36 @@ afterEach(() => {
 });
 
 describe("resolveAuthorization", () => {
-  test("forwards the incoming Authorization header verbatim", () => {
+  test("forwards an HTTP caller's Authorization header verbatim", () => {
     process.env.SURF_API_KEY = "service-key";
-    expect(resolveAuthorization("Bearer sk-surf-user")).toBe(
-      "Bearer sk-surf-user"
-    );
+    expect(
+      resolveAuthorization({
+        authorization: "Bearer sk-surf-user",
+        transport: "http",
+      })
+    ).toBe("Bearer sk-surf-user");
   });
 
-  test("falls back to SURF_API_KEY when no header is sent", () => {
+  test("HTTP never falls back to the deployment service key", () => {
     process.env.SURF_API_KEY = "service-key";
-    expect(resolveAuthorization(undefined)).toBe("Bearer service-key");
+    expect(resolveAuthorization({ transport: "http" })).toBeUndefined();
+    expect(
+      resolveAuthorization({ authorization: "   ", transport: "http" })
+    ).toBeUndefined();
   });
 
-  test("treats a blank header as absent", () => {
+  test("stdio falls back to SURF_API_KEY when no header is sent", () => {
     process.env.SURF_API_KEY = "service-key";
-    expect(resolveAuthorization("   ")).toBe("Bearer service-key");
+    expect(resolveAuthorization({ transport: "stdio" })).toBe("Bearer service-key");
+    expect(
+      resolveAuthorization({ authorization: "   ", transport: "stdio" })
+    ).toBe("Bearer service-key");
   });
 
-  test("returns undefined (anonymous) without header or env key", () => {
+  test("returns undefined without a header or local env key", () => {
     delete process.env.SURF_API_KEY;
-    expect(resolveAuthorization(undefined)).toBeUndefined();
+    expect(resolveAuthorization({ transport: "stdio" })).toBeUndefined();
+    expect(resolveAuthorization()).toBeUndefined();
   });
 });
 
@@ -65,13 +79,8 @@ describe("buildProtectedResourceMetadata", () => {
 });
 
 describe("buildAuthChallenge", () => {
-  test("no challenge when auth is not required", () => {
+  test("always challenges a credential-less request", () => {
     delete process.env.SURF_MCP_REQUIRE_AUTH;
-    expect(buildAuthChallenge(undefined)).toBeNull();
-  });
-
-  test("challenges credential-less requests when required", () => {
-    process.env.SURF_MCP_REQUIRE_AUTH = "1";
     process.env.SURF_MCP_RESOURCE_URL = "https://mcp.example.com";
     expect(buildAuthChallenge(undefined)).toBe(
       'Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"'
@@ -79,22 +88,31 @@ describe("buildAuthChallenge", () => {
   });
 
   test("defaults the resource URL to the hosted endpoint", () => {
-    process.env.SURF_MCP_REQUIRE_AUTH = "true";
     delete process.env.SURF_MCP_RESOURCE_URL;
     expect(buildAuthChallenge("")).toContain("https://mcp.asksurf.ai/.well-known");
   });
 
-  test("requests carrying credentials pass through unchallenged", () => {
-    process.env.SURF_MCP_REQUIRE_AUTH = "1";
+  test("requests carrying a Bearer credential pass through unchallenged", () => {
     expect(buildAuthChallenge("Bearer sk-surf-user")).toBeNull();
+    expect(buildAuthChallenge("bearer eyJhbGciOiJSUzI1NiJ9.e30.sig")).toBeNull();
   });
 
-  test("force challenges a profile without the global auth switch", () => {
-    delete process.env.SURF_MCP_REQUIRE_AUTH;
-    process.env.SURF_MCP_RESOURCE_URL = "https://mcp.example.com";
-    expect(buildAuthChallenge(undefined, true)).toBe(
-      'Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"'
-    );
-    expect(buildAuthChallenge("Bearer sk-surf-user", true)).toBeNull();
+  test("challenges malformed Authorization headers", () => {
+    expect(buildAuthChallenge("Basic sk-surf-user")).not.toBeNull();
+    expect(buildAuthChallenge("Bearer")).not.toBeNull();
+    expect(buildAuthChallenge("Bearer ")).not.toBeNull();
+  });
+});
+
+describe("isBearerAuthorization", () => {
+  test("accepts RFC 6750 bearer credentials", () => {
+    expect(isBearerAuthorization("Bearer abc.DEF-123_+/=")).toBe(true);
+    expect(isBearerAuthorization("bearer opaque-token")).toBe(true);
+  });
+
+  test("rejects other schemes and missing credentials", () => {
+    expect(isBearerAuthorization(undefined)).toBe(false);
+    expect(isBearerAuthorization("Basic abc")).toBe(false);
+    expect(isBearerAuthorization("Bearer a b")).toBe(false);
   });
 });

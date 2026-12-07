@@ -28,16 +28,30 @@ describe("callDataApi auth propagation", () => {
 
     await callDataApi("GET", "market/price", { symbol: "BTC" }, {
       authorization: "Bearer sk-surf-caller",
+      transport: "http",
     });
 
     expect(upstream.headers().authorization).toBe("Bearer sk-surf-caller");
   });
 
-  test("uses the service key when the caller sends none", async () => {
+  test("HTTP ignores the deployment service key when the caller sends none", async () => {
     process.env.SURF_API_KEY = "service-key";
     const upstream = captureFetch();
 
-    await callDataApi("GET", "market/price", { symbol: "BTC" });
+    await callDataApi("GET", "market/price", { symbol: "BTC" }, {
+      transport: "http",
+    });
+
+    expect(upstream.headers().authorization).toBeUndefined();
+  });
+
+  test("stdio uses SURF_API_KEY when the caller sends none", async () => {
+    process.env.SURF_API_KEY = "service-key";
+    const upstream = captureFetch();
+
+    await callDataApi("GET", "market/price", { symbol: "BTC" }, {
+      transport: "stdio",
+    });
 
     expect(upstream.headers().authorization).toBe("Bearer service-key");
   });
@@ -73,13 +87,15 @@ describe("callDataApi error surfacing", () => {
   });
 
   test("zero balance on an authenticated call points at Billing", async () => {
-    process.env.SURF_API_KEY = "service-key";
     failWith(402, {
       error: { code: "PAID_BALANCE_ZERO", message: "insufficient credit" },
     });
 
     await expect(
-      callDataApi("GET", "market/price", { symbol: "BTC" })
+      callDataApi("GET", "market/price", { symbol: "BTC" }, {
+        authorization: "Bearer sk-surf-caller",
+        transport: "http",
+      })
     ).rejects.toThrow(/no credits left[\s\S]*Billing/);
   });
 });

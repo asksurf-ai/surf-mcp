@@ -275,7 +275,7 @@ export async function callDataApi(
     : `${DATA_API_BASE_URL}/`;
   const url = new URL(path.replace(/^\//, ""), baseUrl);
   const headers: Record<string, string> = { accept: "application/json" };
-  const authorization = resolveAuthorization(auth?.authorization);
+  const authorization = resolveAuthorization(auth);
 
   if (authorization) headers.authorization = authorization;
 

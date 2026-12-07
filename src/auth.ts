@@ -3,26 +3,30 @@
  *
  * Hosted (Streamable HTTP) deployments forward the caller's own
  * `Authorization` header so usage and billing attach to the caller's Surf
- * account. When the caller sends no credentials, the process-level
- * SURF_API_KEY (the deployment's service key) applies, and without either
- * the request reaches the API anonymously under its per-IP allowance.
+ * account. Only the local stdio command may use its process-level
+ * SURF_API_KEY, because that key belongs to the person running the client.
  */
 export interface RequestAuth {
   /** Verbatim `Authorization` header from the incoming request, if any. */
   authorization?: string;
+  /** Where this request came from; controls whether the local key may apply. */
+  transport: "http" | "stdio";
 }
 
-export function resolveAuthorization(incoming?: string): string | undefined {
-  const trimmed = incoming?.trim();
+export function resolveAuthorization(auth?: RequestAuth): string | undefined {
+  const trimmed = auth?.authorization?.trim();
   if (trimmed) return trimmed;
 
-  const apiKey = process.env.SURF_API_KEY;
+  if (auth?.transport !== "stdio") return undefined;
+
+  const apiKey = process.env.SURF_API_KEY?.trim();
   return apiKey ? `Bearer ${apiKey}` : undefined;
 }
 
-function authRequired(): boolean {
-  const v = process.env.SURF_MCP_REQUIRE_AUTH?.trim().toLowerCase();
-  return v === "1" || v === "true" || v === "yes";
+const BEARER_AUTHORIZATION = /^Bearer +[^\s,]+$/i;
+
+export function isBearerAuthorization(value?: string): boolean {
+  return BEARER_AUTHORIZATION.test(value?.trim() ?? "");
 }
 
 /**
@@ -32,18 +36,12 @@ function authRequired(): boolean {
  * metadata to the authorization server and open the OAuth login in the
  * user's browser, so subsequent calls bill the signed-in account.
  *
- * Returns the header value to challenge with, or null when the request may
- * proceed (auth not required, or credentials present — the data API is the
- * actual validator).
- *
- * Deployment modes:
- * - neither env set (default): anonymous allowance + API key passthrough
- * - SURF_OAUTH_AUTHORIZATION_SERVER only: OAuth discoverable, not enforced
- * - both set: credential-less requests are challenged into the OAuth flow
+ * Returns the header value to challenge with, or null when the request carries
+ * a Bearer credential. HTTP endpoints are fail-closed regardless of deployment
+ * configuration; the Surf data API remains the credential validator.
  */
-export function buildAuthChallenge(incoming?: string, force = false): string | null {
-  if (!force && !authRequired()) return null;
-  if (incoming?.trim()) return null;
+export function buildAuthChallenge(incoming?: string): string | null {
+  if (isBearerAuthorization(incoming)) return null;
   return `Bearer resource_metadata="${resourceMetadataUrl()}"`;
 }
 

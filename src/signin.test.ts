@@ -37,11 +37,15 @@ afterEach(() => {
 });
 
 function upstream(status: number, body: unknown) {
-  globalThis.fetch = (async (_url: unknown, _init?: RequestInit) =>
-    new Response(JSON.stringify(body), {
+  let authorization: string | undefined;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    authorization = new Headers(init?.headers).get("authorization") ?? undefined;
+    return new Response(JSON.stringify(body), {
       status,
       headers: { "content-type": "application/json" },
-    })) as typeof fetch;
+    });
+  }) as typeof fetch;
+  return { authorization: () => authorization };
 }
 
 async function connect(profile: ProfileName, auth?: RequestAuth) {
@@ -131,7 +135,10 @@ describe("chatgpt profile sign-in challenges", () => {
   test("a rejected sign-in token asks the user to sign in again", async () => {
     upstream(401, { error: { code: "UNAUTHORIZED", message: "token expired" } });
 
-    const result = await callPrice("chatgpt", { authorization: "Bearer expired" });
+    const result = await callPrice("chatgpt", {
+      authorization: "Bearer expired",
+      transport: "http",
+    });
 
     expect(challenges(result)?.[0]).toContain('error="invalid_token"');
   });
@@ -139,20 +146,26 @@ describe("chatgpt profile sign-in challenges", () => {
   test("an empty balance on a signed-in account is not a sign-in problem", async () => {
     upstream(402, { error: { code: "PAID_BALANCE_ZERO", message: "insufficient credit" } });
 
-    const result = await callPrice("chatgpt", { authorization: "Bearer user" });
+    const result = await callPrice("chatgpt", {
+      authorization: "Bearer user",
+      transport: "http",
+    });
 
     expect(result.isError).toBe(true);
     expect(challenges(result)).toBeUndefined();
     expect(text(result)).toContain("Billing");
   });
 
-  test("a failing deployment service key does not challenge the user", async () => {
+  test("the deployment service key never authenticates an HTTP tool call", async () => {
     process.env.SURF_API_KEY = "service-key";
-    upstream(401, { error: { code: "UNAUTHORIZED", message: "revoked" } });
+    const captured = upstream(401, {
+      error: { code: "UNAUTHORIZED", message: "credential required" },
+    });
 
     const result = await callPrice("chatgpt");
 
-    expect(challenges(result)).toBeUndefined();
+    expect(captured.authorization()).toBeUndefined();
+    expect(challenges(result)?.[0]).toContain('error="insufficient_scope"');
   });
 
   test("no challenge while OAuth is not configured", async () => {
@@ -177,5 +190,14 @@ describe("default profile", () => {
     expect(text(result)).toContain("Authorization: Bearer");
     expect(tools[0]!.securitySchemes).toBeUndefined();
     expect(tools[0]!._meta?.securitySchemes).toBeUndefined();
+  });
+
+  test("stdio server uses the local SURF_API_KEY", async () => {
+    process.env.SURF_API_KEY = "local-user-key";
+    const captured = upstream(200, { data: [] });
+
+    await callPrice("default", { transport: "stdio" });
+
+    expect(captured.authorization()).toBe("Bearer local-user-key");
   });
 });

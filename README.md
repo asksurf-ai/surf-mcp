@@ -11,11 +11,16 @@ Add to your MCP client config — no clone or install needed:
   "mcpServers": {
     "surf": {
       "type": "http",
-      "url": "https://mcp.asksurf.ai/mcp"
+      "url": "https://mcp.asksurf.ai/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-surf-credential>"
+      }
     }
   }
 }
 ```
+
+The hosted HTTP endpoint requires caller authentication. MCP clients that support OAuth can omit the header on the first request and follow the `401` challenge to Surf's authorization server. Use the header form with a Surf API key when the client does not support OAuth.
 
 To run the stdio package locally instead:
 
@@ -36,7 +41,7 @@ To run the stdio package locally instead:
 ### Prerequisites
 
 - Node.js 20+ or [Bun](https://bun.sh)
-- Optional: a Surf API key ([get one here](https://ask.surf)) for account credits and higher limits. Without a key, Surf's anonymous per-IP allowance applies.
+- For local stdio, a Surf API key ([get one here](https://ask.surf)) for account credits and higher limits. Without a key, the local transport uses Surf's anonymous per-IP allowance.
 
 ### Config file locations
 
@@ -53,7 +58,7 @@ claude plugin marketplace add asksurf-ai/surf-mcp
 claude plugin install surf@surf
 ```
 
-The plugin connects to the hosted MCP endpoint. Anonymous usage is limited by Surf's per-IP allowance; ChatGPT review should link the dedicated review account through Surf OAuth so calls use that account's quota.
+The plugin connects to the authenticated hosted MCP endpoint. Sign in through Surf OAuth, or configure a Surf API key as the Bearer credential, so calls use that account's quota.
 
 ## ChatGPT and Codex plugin
 
@@ -63,7 +68,7 @@ The repository contains a Codex/ChatGPT plugin package under [`plugins/surf`](pl
 codex plugin marketplace add asksurf-ai/surf-mcp
 ```
 
-Register `https://mcp.asksurf.ai/mcp/chatgpt` in [ChatGPT Plugins](https://chatgpt.com/plugins), then authorize the dedicated review account through OAuth during connection. This endpoint is OAuth-only; `/mcp` remains the anonymous/API-key endpoint. OpenAI review requires reviewer credentials that work without email codes, SMS codes, magic links, or additional MFA. Keep the account address and private sign-in details in the dashboard's **Review details**, never in this repository. See [`docs/chatgpt-plugin-submission.md`](docs/chatgpt-plugin-submission.md) for the submission checklist and live preflight.
+Register `https://mcp.asksurf.ai/mcp/chatgpt` in [ChatGPT Plugins](https://chatgpt.com/plugins), then authorize the dedicated review account through OAuth during connection. This endpoint is OAuth-only; `/mcp` requires a Surf OAuth token or API key. OpenAI review requires reviewer credentials that work without email codes, SMS codes, magic links, or additional MFA. Keep the account address and private sign-in details in the dashboard's **Review details**, never in this repository. See [`docs/chatgpt-plugin-submission.md`](docs/chatgpt-plugin-submission.md) for the submission checklist and live preflight.
 
 ## Streamable HTTP deployment
 
@@ -84,11 +89,9 @@ The server exposes:
 
 ### Authentication
 
-Each HTTP request's `Authorization` header is forwarded verbatim to the Surf data API, so callers presenting their own Surf API key (or a Surf-issued OAuth token, once available) are billed and rate-limited on their own account. Resolution order per request:
+Every MCP HTTP request must carry a valid `Authorization: Bearer ...` credential. Missing or malformed credentials receive `401` plus a `WWW-Authenticate` challenge before `initialize`, `tools/list`, or `tools/call` reaches the MCP transport. Each request's header is forwarded verbatim to the Surf data API, so the caller is billed and rate-limited on their own account.
 
-1. The incoming `Authorization` header, forwarded as-is
-2. The deployment's `SURF_API_KEY` service key (`Bearer` scheme)
-3. Anonymous — the Surf API's per-IP allowance applies
+HTTP mode never uses the deployment's `SURF_API_KEY`. The process environment key is used only by the local stdio command, where it belongs to the person running the client. Do not configure `SURF_API_KEY` on a public HTTP deployment.
 
 Environment variables for OAuth discovery and login:
 
@@ -96,15 +99,6 @@ Environment variables for OAuth discovery and login:
 |----------|---------|
 | `SURF_OAUTH_AUTHORIZATION_SERVER` | Issuer URL of the Surf OAuth authorization server (e.g. `https://api.asksurf.ai/muninn/v2/oauth`), advertised verbatim as the protected resource's `authorization_servers` entry — it must equal the `issuer` in the server's discovery document, since OpenID Connect clients compare the two by exact string match. Unset (default) keeps the metadata endpoints dark. |
 | `SURF_MCP_RESOURCE_URL` | Public URL of this MCP deployment (default `https://mcp.asksurf.ai`). |
-| `SURF_MCP_REQUIRE_AUTH` | `1`/`true` makes `/mcp` answer credential-less requests with `401` + `WWW-Authenticate`, which is what makes MCP clients open the OAuth login in the user's browser. Requires the discovery endpoint to be live. |
-
-Deployment modes:
-
-| `SURF_OAUTH_AUTHORIZATION_SERVER` | `SURF_MCP_REQUIRE_AUTH` | Behavior |
-|---|---|---|
-| unset | unset | Anonymous allowance + API key passthrough (current beta) |
-| set | unset | OAuth discoverable for clients that look for it; anonymous still allowed |
-| set | set | Credential-less requests are challenged into the OAuth login flow |
 
 Scopes: `data:read` is the base scope of every grant. Requesting `openid` additionally returns an ID token and enables the userinfo endpoint; `email` releases the account's verified email through both. When registering the server with a host that supports domain restrictions, request `openid email` (the data scope is implied).
 
@@ -112,10 +106,10 @@ Build and run the included container:
 
 ```bash
 docker build -t surf-mcp .
-docker run --rm -p 3000:3000 -e SURF_API_KEY=your-service-api-key surf-mcp
+docker run --rm -p 3000:3000 surf-mcp
 ```
 
-The limited beta is live at `https://mcp.asksurf.ai/mcp`. For higher capacity, keep a dedicated, rate-limited `SURF_API_KEY` in the host's secret manager; never put it in plugin manifests or client-visible responses.
+The hosted endpoint is live at `https://mcp.asksurf.ai/mcp`. Every caller supplies their own OAuth token or Surf API key; never configure a deployment-wide `SURF_API_KEY` for the HTTP service or put credentials in plugin manifests.
 
 The included Vercel Functions adapter exposes the same endpoints from `api/mcp.ts`, `api/mcp-chatgpt.ts`, and `api/healthz.ts`. Deploy it to a Vercel project when a serverless beta is preferable to the container image.
 
