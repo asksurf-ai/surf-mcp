@@ -31,9 +31,19 @@ const CALLER_AUTH_CACHE_TTL_MS = 30_000;
 const CALLER_AUTH_CACHE_MAX_ENTRIES = 1024;
 const CALLER_AUTH_TIMEOUT_MS = 5_000;
 
-export type CallerAuthorizationValidation = "valid" | "invalid" | "unavailable";
+export type CallerAuthType = "oauth" | "api_key";
 
-const validatedCallerAuthorizations = new Map<string, number>();
+export type CallerAuthorizationValidation =
+  | { status: "valid"; authType: CallerAuthType }
+  | { status: "invalid" }
+  | { status: "unavailable" };
+
+interface CachedCallerAuthorization {
+  authType: CallerAuthType;
+  expiresAt: number;
+}
+
+const validatedCallerAuthorizations = new Map<string, CachedCallerAuthorization>();
 
 export function isBearerAuthorization(value?: string): boolean {
   return BEARER_AUTHORIZATION.test(value?.trim() ?? "");
@@ -62,6 +72,13 @@ export function buildInvalidTokenChallenge(): string {
   );
 }
 
+export function buildOAuthOnlyChallenge(): string {
+  return (
+    `${buildAuthChallenge(undefined)}, error="invalid_token", ` +
+    'error_description="This MCP endpoint requires a Surf OAuth sign-in; API keys are not accepted."'
+  );
+}
+
 /**
  * Verifies that a syntactically valid Bearer credential authenticates to the
  * Surf data API. The API remains the credential authority; MCP only caches a
@@ -75,37 +92,41 @@ export async function validateCallerAuthorization(
   const cacheKey = createHash("sha256").update(authorization).digest("hex");
   const now = Date.now();
   const cachedUntil = validatedCallerAuthorizations.get(cacheKey);
-  if (cachedUntil !== undefined && cachedUntil > now) return "valid";
+  if (cachedUntil !== undefined && cachedUntil.expiresAt > now) {
+    return { status: "valid", authType: cachedUntil.authType };
+  }
   if (cachedUntil !== undefined) validatedCallerAuthorizations.delete(cacheKey);
 
   const baseUrl = dataApiBaseUrl();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CALLER_AUTH_TIMEOUT_MS);
   try {
-    const response = await fetcher(`${baseUrl}me/credits`, {
+    const response = await fetcher(`${baseUrl}auth/verify`, {
       method: "GET",
       headers: {
         accept: "application/json",
         authorization,
       },
+      redirect: "error",
       signal: controller.signal,
     });
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel().catch(() => {});
-      return "invalid";
+      return { status: "invalid" };
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      return "unavailable";
+      return { status: "unavailable" };
     }
     const body = (await response.json()) as unknown;
-    if (typeof body !== "object" || body === null || !("data" in body)) {
-      return "unavailable";
+    const authType = authTypeFromVerifyResponse(body);
+    if (authType === undefined) {
+      return { status: "unavailable" };
     }
-    rememberValidCallerAuthorization(cacheKey);
-    return "valid";
+    rememberValidCallerAuthorization(cacheKey, authType);
+    return { status: "valid", authType };
   } catch {
-    return "unavailable";
+    return { status: "unavailable" };
   } finally {
     clearTimeout(timer);
   }
@@ -117,17 +138,35 @@ function dataApiBaseUrl(): string {
   return configured.endsWith("/") ? configured : `${configured}/`;
 }
 
-function rememberValidCallerAuthorization(cacheKey: string): void {
+function authTypeFromVerifyResponse(body: unknown): CallerAuthType | undefined {
+  if (typeof body !== "object" || body === null || !("data" in body)) {
+    return undefined;
+  }
+  const data = (body as { data?: unknown }).data;
+  if (typeof data !== "object" || data === null || !("auth_type" in data)) {
+    return undefined;
+  }
+  const authType = (data as { auth_type?: unknown }).auth_type;
+  return authType === "oauth" || authType === "api_key" ? authType : undefined;
+}
+
+function rememberValidCallerAuthorization(
+  cacheKey: string,
+  authType: CallerAuthType
+): void {
   const now = Date.now();
-  for (const [key, expiresAt] of validatedCallerAuthorizations) {
-    if (expiresAt <= now) validatedCallerAuthorizations.delete(key);
+  for (const [key, entry] of validatedCallerAuthorizations) {
+    if (entry.expiresAt <= now) validatedCallerAuthorizations.delete(key);
   }
   while (validatedCallerAuthorizations.size >= CALLER_AUTH_CACHE_MAX_ENTRIES) {
     const oldest = validatedCallerAuthorizations.keys().next().value;
     if (oldest === undefined) break;
     validatedCallerAuthorizations.delete(oldest);
   }
-  validatedCallerAuthorizations.set(cacheKey, now + CALLER_AUTH_CACHE_TTL_MS);
+  validatedCallerAuthorizations.set(cacheKey, {
+    authType,
+    expiresAt: now + CALLER_AUTH_CACHE_TTL_MS,
+  });
 }
 
 function resourceMetadataUrl(): string {

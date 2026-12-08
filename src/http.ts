@@ -3,6 +3,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import {
   buildAuthChallenge,
   buildInvalidTokenChallenge,
+  buildOAuthOnlyChallenge,
   validateCallerAuthorization,
 } from "./auth.js";
 import { PROFILES, type ProfileName } from "./profiles.js";
@@ -33,11 +34,11 @@ export async function handleMcpHttpRequest(
   const validation = await validateCallerAuthorization(
     req.headers.authorization!.trim()
   );
-  if (validation === "invalid") {
+  if (validation.status === "invalid") {
     writeAuthError(res, profile, buildInvalidTokenChallenge());
     return;
   }
-  if (validation === "unavailable") {
+  if (validation.status === "unavailable") {
     res.writeHead(503, {
       "cache-control": "no-store",
       "content-type": "application/json",
@@ -53,6 +54,10 @@ export async function handleMcpHttpRequest(
         id: null,
       })
     );
+    return;
+  }
+  if (PROFILES[profile].oauthOnly && validation.authType !== "oauth") {
+    writeAuthError(res, profile, buildOAuthOnlyChallenge());
     return;
   }
 

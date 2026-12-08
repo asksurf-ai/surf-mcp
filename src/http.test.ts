@@ -91,7 +91,7 @@ async function postMcp(
 describe("handleMcpHttpRequest", () => {
   test("answers an authenticated GET with 405 instead of an empty SSE stream", async () => {
     globalThis.fetch = (async () =>
-      Response.json({ data: {} })) as unknown as typeof fetch;
+      Response.json({ data: { auth_type: "oauth" } })) as unknown as typeof fetch;
     const { req, res, captured } = fakeExchange("GET", {
       authorization: "Bearer valid-get-caller",
       accept: "text/event-stream",
@@ -184,8 +184,8 @@ describe("handleMcpHttpRequest", () => {
     process.env.SURF_API_KEY = "deployment-service-key";
     let upstreamAuthorization: string | undefined;
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      if (String(input).endsWith("/gateway/v1/me/credits")) {
-        return Response.json({ data: {} });
+      if (String(input).endsWith("/gateway/v1/auth/verify")) {
+        return Response.json({ data: { auth_type: "api_key" } });
       }
       if (String(input) === "https://api.asksurf.ai/gateway/openapi.json") {
         return Response.json(SPEC);
@@ -217,5 +217,70 @@ describe("handleMcpHttpRequest", () => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
     }
+  });
+
+  const acceptedCredentials = [
+    { name: "OAuth on default MCP", profile: "default" as const, authType: "oauth" },
+    { name: "OAuth on ChatGPT MCP", profile: "chatgpt" as const, authType: "oauth" },
+    { name: "data:read API key on default MCP", profile: "default" as const, authType: "api_key" },
+  ];
+  for (const tc of acceptedCredentials) {
+    test(`accepts ${tc.name}`, async () => {
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        if (String(input).endsWith("/gateway/v1/auth/verify")) {
+          return Response.json({ data: { auth_type: tc.authType } });
+        }
+        if (String(input) === "https://api.asksurf.ai/gateway/openapi.json") {
+          return Response.json(SPEC);
+        }
+        return Response.json({ data: {} });
+      }) as typeof fetch;
+
+      const server = createServer((req, res) => {
+        void handleMcpHttpRequest(req, res, tc.profile);
+      });
+      const port = await listen(server);
+      try {
+        const response = await postMcp(
+          port,
+          `Bearer accepted-${tc.profile}-${tc.authType}-caller`,
+          {
+            jsonrpc: "2.0",
+            id: 10,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "test", version: "1" },
+            },
+          }
+        );
+        expect(response.status).toBe(200);
+      } finally {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+        });
+      }
+    });
+  }
+
+  test("rejects an API key on the OAuth-only ChatGPT route", async () => {
+    globalThis.fetch = (async () =>
+      Response.json({ data: { auth_type: "api_key" } })) as unknown as typeof fetch;
+    const { req, res, captured } = fakeExchange("POST", {
+      authorization: "Bearer chatgpt-api-key-caller",
+    }, {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "initialize",
+      params: {},
+    });
+
+    await handleMcpHttpRequest(req, res, "chatgpt");
+
+    expect(captured.status).toBe(401);
+    expect(String(captured.headers?.["www-authenticate"])).toContain(
+      "requires a Surf OAuth sign-in"
+    );
   });
 });
