@@ -6,6 +6,8 @@
  * account. Only the local stdio command may use its process-level
  * SURF_API_KEY, because that key belongs to the person running the client.
  */
+import { createHash } from "node:crypto";
+
 export interface RequestAuth {
   /** Verbatim `Authorization` header from the incoming request, if any. */
   authorization?: string;
@@ -25,6 +27,14 @@ export function resolveAuthorization(auth?: RequestAuth): string | undefined {
 
 const BEARER_AUTHORIZATION = /^Bearer +[^\s,]+$/i;
 
+const CALLER_AUTH_CACHE_TTL_MS = 30_000;
+const CALLER_AUTH_CACHE_MAX_ENTRIES = 1024;
+const CALLER_AUTH_TIMEOUT_MS = 5_000;
+
+export type CallerAuthorizationValidation = "valid" | "invalid" | "unavailable";
+
+const validatedCallerAuthorizations = new Map<string, number>();
+
 export function isBearerAuthorization(value?: string): boolean {
   return BEARER_AUTHORIZATION.test(value?.trim() ?? "");
 }
@@ -43,6 +53,81 @@ export function isBearerAuthorization(value?: string): boolean {
 export function buildAuthChallenge(incoming?: string): string | null {
   if (isBearerAuthorization(incoming)) return null;
   return `Bearer resource_metadata="${resourceMetadataUrl()}"`;
+}
+
+export function buildInvalidTokenChallenge(): string {
+  return (
+    `${buildAuthChallenge(undefined)}, error="invalid_token", ` +
+    'error_description="The Surf credential is invalid or expired. Sign in again."'
+  );
+}
+
+/**
+ * Verifies that a syntactically valid Bearer credential authenticates to the
+ * Surf data API. The API remains the credential authority; MCP only caches a
+ * successful result briefly so initialize and metadata requests do not bypass
+ * authentication before the first tool call reaches the API.
+ */
+export async function validateCallerAuthorization(
+  authorization: string,
+  fetcher: typeof fetch = globalThis.fetch
+): Promise<CallerAuthorizationValidation> {
+  const cacheKey = createHash("sha256").update(authorization).digest("hex");
+  const now = Date.now();
+  const cachedUntil = validatedCallerAuthorizations.get(cacheKey);
+  if (cachedUntil !== undefined && cachedUntil > now) return "valid";
+  if (cachedUntil !== undefined) validatedCallerAuthorizations.delete(cacheKey);
+
+  const baseUrl = dataApiBaseUrl();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CALLER_AUTH_TIMEOUT_MS);
+  try {
+    const response = await fetcher(`${baseUrl}me/credits`, {
+      method: "GET",
+      headers: {
+        accept: "application/json",
+        authorization,
+      },
+      signal: controller.signal,
+    });
+    if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel().catch(() => {});
+      return "invalid";
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return "unavailable";
+    }
+    const body = (await response.json()) as unknown;
+    if (typeof body !== "object" || body === null || !("data" in body)) {
+      return "unavailable";
+    }
+    rememberValidCallerAuthorization(cacheKey);
+    return "valid";
+  } catch {
+    return "unavailable";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function dataApiBaseUrl(): string {
+  const configured =
+    process.env.SURF_API_BASE_URL ?? "https://api.asksurf.ai/gateway/v1";
+  return configured.endsWith("/") ? configured : `${configured}/`;
+}
+
+function rememberValidCallerAuthorization(cacheKey: string): void {
+  const now = Date.now();
+  for (const [key, expiresAt] of validatedCallerAuthorizations) {
+    if (expiresAt <= now) validatedCallerAuthorizations.delete(key);
+  }
+  while (validatedCallerAuthorizations.size >= CALLER_AUTH_CACHE_MAX_ENTRIES) {
+    const oldest = validatedCallerAuthorizations.keys().next().value;
+    if (oldest === undefined) break;
+    validatedCallerAuthorizations.delete(oldest);
+  }
+  validatedCallerAuthorizations.set(cacheKey, now + CALLER_AUTH_CACHE_TTL_MS);
 }
 
 function resourceMetadataUrl(): string {

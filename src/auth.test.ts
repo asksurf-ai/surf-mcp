@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   buildAuthChallenge,
+  buildInvalidTokenChallenge,
   isBearerAuthorization,
   resolveAuthorization,
+  validateCallerAuthorization,
 } from "./auth.js";
 import { buildProtectedResourceMetadata } from "./wellknown.js";
 
@@ -101,6 +103,56 @@ describe("buildAuthChallenge", () => {
     expect(buildAuthChallenge("Basic sk-surf-user")).not.toBeNull();
     expect(buildAuthChallenge("Bearer")).not.toBeNull();
     expect(buildAuthChallenge("Bearer ")).not.toBeNull();
+  });
+});
+
+describe("validateCallerAuthorization", () => {
+  test("accepts a caller credential the Surf API authenticates", async () => {
+    let request: { url: string; authorization: string | null } | undefined;
+    const result = await validateCallerAuthorization(
+      "Bearer valid-caller-auth-test",
+      (async (input: string | URL | Request, init?: RequestInit) => {
+        request = {
+          url: String(input),
+          authorization: new Headers(init?.headers).get("authorization"),
+        };
+        return Response.json({ data: { credits_remaining: 1 } });
+      }) as unknown as typeof fetch
+    );
+
+    expect(result).toBe("valid");
+    expect(request?.url).toBe("https://api.asksurf.ai/gateway/v1/me/credits");
+    expect(request?.authorization).toBe("Bearer valid-caller-auth-test");
+  });
+
+  test("rejects a credential the Surf API does not authenticate", async () => {
+    const result = await validateCallerAuthorization(
+      "Bearer invalid-caller-auth-test",
+      (async () =>
+        Response.json(
+          { error: { code: "UNAUTHORIZED", message: "invalid API key" } },
+          { status: 401 }
+        )) as unknown as typeof fetch
+    );
+
+    expect(result).toBe("invalid");
+  });
+
+  test("fails closed when the auth authority is unavailable", async () => {
+    const result = await validateCallerAuthorization(
+      "Bearer unavailable-caller-auth-test",
+      (async () => {
+        throw new Error("upstream unavailable");
+      }) as unknown as typeof fetch
+    );
+
+    expect(result).toBe("unavailable");
+  });
+
+  test("builds an RFC 6750 invalid_token challenge", () => {
+    process.env.SURF_MCP_RESOURCE_URL = "https://mcp.example.com";
+    expect(buildInvalidTokenChallenge()).toContain('error="invalid_token"');
+    expect(buildInvalidTokenChallenge()).toContain("https://mcp.example.com/.well-known");
   });
 });
 

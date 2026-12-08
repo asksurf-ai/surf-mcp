@@ -1,6 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { buildAuthChallenge } from "./auth.js";
+import {
+  buildAuthChallenge,
+  buildInvalidTokenChallenge,
+  validateCallerAuthorization,
+} from "./auth.js";
 import { PROFILES, type ProfileName } from "./profiles.js";
 import { createSurfServer } from "./server.js";
 import { loadSpec } from "./spec.js";
@@ -22,19 +26,29 @@ export async function handleMcpHttpRequest(
   // launch the login flow from the first request.
   const challenge = buildAuthChallenge(req.headers.authorization);
   if (challenge) {
-    res.writeHead(401, {
+    writeAuthError(res, profile, challenge);
+    return;
+  }
+
+  const validation = await validateCallerAuthorization(
+    req.headers.authorization!.trim()
+  );
+  if (validation === "invalid") {
+    writeAuthError(res, profile, buildInvalidTokenChallenge());
+    return;
+  }
+  if (validation === "unavailable") {
+    res.writeHead(503, {
+      "cache-control": "no-store",
       "content-type": "application/json",
-      "www-authenticate": challenge,
+      "retry-after": "5",
     });
     res.end(
       JSON.stringify({
         jsonrpc: "2.0",
         error: {
-          code: -32001,
-          message:
-            PROFILES[profile].oauthOnly
-              ? "Authentication required: complete the OAuth flow advertised in WWW-Authenticate."
-              : "Authentication required: complete the OAuth flow advertised in WWW-Authenticate, or supply a Surf API key as a Bearer token.",
+          code: -32002,
+          message: "Authentication is temporarily unavailable. Retry shortly.",
         },
         id: null,
       })
@@ -104,4 +118,29 @@ export async function handleMcpHttpRequest(
       );
     }
   }
+}
+
+function writeAuthError(
+  res: ServerResponse,
+  profile: ProfileName,
+  challenge: string
+): void {
+  res.writeHead(401, {
+    "cache-control": "no-store",
+    "content-type": "application/json",
+    "www-authenticate": challenge,
+  });
+  res.end(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      error: {
+        code: -32001,
+        message:
+          PROFILES[profile].oauthOnly
+            ? "Authentication required: complete the OAuth flow advertised in WWW-Authenticate."
+            : "Authentication required: complete the OAuth flow advertised in WWW-Authenticate, or supply a Surf API key as a Bearer token.",
+      },
+      id: null,
+    })
+  );
 }

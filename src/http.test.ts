@@ -90,8 +90,10 @@ async function postMcp(
 
 describe("handleMcpHttpRequest", () => {
   test("answers an authenticated GET with 405 instead of an empty SSE stream", async () => {
+    globalThis.fetch = (async () =>
+      Response.json({ data: {} })) as unknown as typeof fetch;
     const { req, res, captured } = fakeExchange("GET", {
-      authorization: "Bearer token",
+      authorization: "Bearer valid-get-caller",
       accept: "text/event-stream",
     });
 
@@ -154,10 +156,37 @@ describe("handleMcpHttpRequest", () => {
     expect(String(captured.headers?.["www-authenticate"])).toContain("resource_metadata=");
   });
 
+  test("rejects a well-formed token that Surf does not authenticate", async () => {
+    globalThis.fetch = (async () =>
+      Response.json(
+        { error: { code: "UNAUTHORIZED", message: "invalid API key" } },
+        { status: 401 }
+      )) as unknown as typeof fetch;
+    const { req, res, captured } = fakeExchange("POST", {
+      authorization: "Bearer forged-caller-token",
+    }, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {},
+    });
+
+    await handleMcpHttpRequest(req, res, "default");
+
+    expect(captured.status).toBe(401);
+    expect(String(captured.headers?.["www-authenticate"])).toContain(
+      'error="invalid_token"'
+    );
+    expect(JSON.parse(captured.body ?? "{}").error.code).toBe(-32001);
+  });
+
   test("forwards only the caller's token to the Surf data API", async () => {
     process.env.SURF_API_KEY = "deployment-service-key";
     let upstreamAuthorization: string | undefined;
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith("/gateway/v1/me/credits")) {
+        return Response.json({ data: {} });
+      }
       if (String(input) === "https://api.asksurf.ai/gateway/openapi.json") {
         return Response.json(SPEC);
       }
@@ -171,7 +200,7 @@ describe("handleMcpHttpRequest", () => {
     const port = await listen(server);
 
     try {
-      const response = await postMcp(port, "Bearer sk-surf-caller", {
+      const response = await postMcp(port, "Bearer valid-tool-caller", {
         jsonrpc: "2.0",
         id: 4,
         method: "tools/call",
@@ -182,7 +211,7 @@ describe("handleMcpHttpRequest", () => {
       });
 
       expect(response.status).toBe(200);
-      expect(upstreamAuthorization).toBe("Bearer sk-surf-caller");
+      expect(upstreamAuthorization).toBe("Bearer valid-tool-caller");
     } finally {
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
