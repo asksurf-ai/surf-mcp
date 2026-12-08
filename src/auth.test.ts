@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   buildAuthChallenge,
+  buildInvalidTokenChallenge,
+  buildOAuthOnlyChallenge,
   isBearerAuthorization,
   resolveAuthorization,
+  validateCallerAuthorization,
 } from "./auth.js";
 import { buildProtectedResourceMetadata } from "./wellknown.js";
 
@@ -101,6 +104,83 @@ describe("buildAuthChallenge", () => {
     expect(buildAuthChallenge("Basic sk-surf-user")).not.toBeNull();
     expect(buildAuthChallenge("Bearer")).not.toBeNull();
     expect(buildAuthChallenge("Bearer ")).not.toBeNull();
+  });
+});
+
+describe("validateCallerAuthorization", () => {
+  test("accepts a data:read API key and requests the auth verifier without redirects", async () => {
+    let request:
+      | { url: string; authorization: string | null; redirect: RequestInit["redirect"] }
+      | undefined;
+    const result = await validateCallerAuthorization(
+      "Bearer valid-api-key-auth-test",
+      (async (input: string | URL | Request, init?: RequestInit) => {
+        request = {
+          url: String(input),
+          authorization: new Headers(init?.headers).get("authorization"),
+          redirect: init?.redirect,
+        };
+        return Response.json({ data: { auth_type: "api_key" } });
+      }) as unknown as typeof fetch
+    );
+
+    expect(result).toEqual({ status: "valid", authType: "api_key" });
+    expect(request?.url).toBe("https://api.asksurf.ai/gateway/v1/auth/verify");
+    expect(request?.authorization).toBe("Bearer valid-api-key-auth-test");
+    expect(request?.redirect).toBe("error");
+  });
+
+  test("rejects a credential the Surf API does not authenticate", async () => {
+    const result = await validateCallerAuthorization(
+      "Bearer invalid-caller-auth-test",
+      (async () =>
+        Response.json(
+          { error: { code: "UNAUTHORIZED", message: "invalid API key" } },
+          { status: 401 }
+        )) as unknown as typeof fetch
+    );
+
+    expect(result).toEqual({ status: "invalid" });
+  });
+
+  test("fails closed when the auth authority is unavailable", async () => {
+    const result = await validateCallerAuthorization(
+      "Bearer unavailable-caller-auth-test",
+      (async () => {
+        throw new Error("upstream unavailable");
+      }) as unknown as typeof fetch
+    );
+
+    expect(result).toEqual({ status: "unavailable" });
+  });
+
+  test("builds an RFC 6750 invalid_token challenge", () => {
+    process.env.SURF_MCP_RESOURCE_URL = "https://mcp.example.com";
+    expect(buildInvalidTokenChallenge()).toContain('error="invalid_token"');
+    expect(buildInvalidTokenChallenge()).toContain("https://mcp.example.com/.well-known");
+  });
+
+  test("preserves the OAuth auth type in the successful cache", async () => {
+    let calls = 0;
+    const fetcher = (async () => {
+      calls++;
+      return Response.json({ data: { auth_type: "oauth" } });
+    }) as unknown as typeof fetch;
+
+    expect(
+      await validateCallerAuthorization("Bearer cached-oauth-auth-test", fetcher)
+    ).toEqual({ status: "valid", authType: "oauth" });
+    expect(
+      await validateCallerAuthorization("Bearer cached-oauth-auth-test", fetcher)
+    ).toEqual({ status: "valid", authType: "oauth" });
+    expect(calls).toBe(1);
+  });
+
+  test("builds an OAuth-only challenge", () => {
+    process.env.SURF_MCP_RESOURCE_URL = "https://mcp.example.com";
+    const challenge = buildOAuthOnlyChallenge();
+    expect(challenge).toContain('error="invalid_token"');
+    expect(challenge).toContain("requires a Surf OAuth sign-in");
   });
 });
 

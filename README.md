@@ -89,7 +89,7 @@ The server exposes:
 
 ### Authentication
 
-Every MCP HTTP request must carry a valid `Authorization: Bearer ...` credential. Missing or malformed credentials receive `401` plus a `WWW-Authenticate` challenge before `initialize`, `tools/list`, or `tools/call` reaches the MCP transport. Each request's header is forwarded verbatim to the Surf data API, so the caller is billed and rate-limited on their own account.
+Every MCP HTTP request must carry a valid `Authorization: Bearer ...` credential. Missing, malformed, or rejected credentials receive `401` plus a `WWW-Authenticate` challenge before `initialize`, `tools/list`, or `tools/call` reaches the MCP transport. MCP verifies the credential with the Surf data API's zero-credit `auth/verify` endpoint (success and auth type are cached for 30 seconds), then forwards the caller's header verbatim to each tool request so usage is billed and rate-limited on their own account. `/mcp/chatgpt` accepts OAuth tokens only; API keys are rejected there.
 
 HTTP mode never uses the deployment's `SURF_API_KEY`. The process environment key is used only by the local stdio command, where it belongs to the person running the client. Do not configure `SURF_API_KEY` on a public HTTP deployment.
 
